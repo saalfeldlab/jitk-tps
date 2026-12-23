@@ -201,6 +201,7 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 		I = buildIdentity( ndims );
 		tmp = new DMatrixRMaj( ndims, ndims );
 
+
 		dMatrix = new DMatrixRMaj( ndims, nLandmarks );
 		dMatrix.setData( dMatrixData );
 	}
@@ -354,10 +355,35 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 	 * The main workhorse method.
 	 * <p>
 	 * Implements Equation (5) in Davis et al. and calls reorganizeW.
+	 * <p>
+	 * Dispatches to {@link #computeWReduced} when the kernel matrix G is a
+	 * scalar multiple of the identity - see {@link #hasScalarKernel} - and to
+	 * {@link #computeWGeneral}, which builds and factors the full L matrix,
+	 * otherwise. Both compute the same D, A and b from the same y; the reduced
+	 * path is a change of arithmetic, not of definition.
 	 *
 	 * @param yMatrix the y matrix
 	 */
 	protected void computeW( final DMatrixRMaj yMatrix )
+	{
+		if ( hasScalarKernel() )
+			computeWReduced( yMatrix );
+		else
+			computeWGeneral( yMatrix );
+	}
+
+	/**
+	 * Solves the system in its full {@code ndims * ( nLandmarks + ndims + 1 )}
+	 * square form, by way of {@link #computeL}, {@link #computeK},
+	 * {@link #computeP} and {@link #reorganizeW}.
+	 * <p>
+	 * This is the original implementation of {@link #computeW}, and is what
+	 * still runs for any subclass that customizes how the system is built. It
+	 * makes no assumption about the form of the kernel.
+	 *
+	 * @param yMatrix the y matrix
+	 */
+	protected void computeWGeneral( final DMatrixRMaj yMatrix )
 	{
 
 		final DMatrixRMaj kMatrix;
@@ -391,8 +417,6 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 			pMatrix = null;
 		}
 
-//		gMatrix = new DMatrix( ndims, ndims );
-
 		final DMatrixRMaj lMatrix = computeL( kMatrix, pMatrix );
 
 		final LinearSolverDense< DMatrixRMaj > solver;
@@ -413,6 +437,240 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 
 		reorganizeW( wMatrix );
 
+	}
+
+	/**
+	 * Solves the same system as {@link #computeWGeneral}, but in the reduced
+	 * form its Kronecker structure permits.
+	 * <p>
+	 * When G is a scalar multiple of the identity - as it is for this kernel,
+	 * where {@code computeG} builds {@code r2Logr( r ) * I} and
+	 * {@code computeReflexiveG} builds {@code stiffness * I} - every
+	 * {@code ndims x ndims} block of L is too, so
+	 *
+	 * <pre>
+	 * L == Lsmall (x) I_ndims
+	 * </pre>
+	 *
+	 * for an {@code ( nLandmarks + ndims + 1 )} square Lsmall. Since y is
+	 * ordered landmark-major and dimension-minor, reshaping it to
+	 * {@code n x ndims} turns {@code L w == y} into
+	 * {@code Lsmall * Wsmall == Ysmall}: the same solve with {@code ndims}
+	 * right hand sides, on a matrix {@code ndims} times smaller in each
+	 * direction. That is {@code ndims^2} less memory and about
+	 * {@code ndims^3} fewer flops - 8x in 2d, 27x in 3d.
+	 * <p>
+	 * The dimensions never couple, so this is not an approximation: the
+	 * results are bit-identical to the full solve, since elimination on the
+	 * expanded matrix performs the same scalar operations on each of the
+	 * {@code ndims} interleaved copies. See {@code doc/kronecker-reduction.md}
+	 * for the derivation, and {@code KroneckerReduction} in the test sources
+	 * for the check.
+	 *
+	 * @param yMatrix the y matrix, in the same full-length layout that
+	 *            {@link #buildDisplacements} produces
+	 */
+	protected void computeWReduced( final DMatrixRMaj yMatrix )
+	{
+		final int n = computeAffine ? nLandmarks + ndims + 1 : nLandmarks;
+
+		dMatrix = new DMatrixRMaj( ndims, nLandmarks );
+		if ( computeAffine )
+		{
+			aMatrix = new double[ ndims ][ ndims ];
+			bVector = new double[ ndims ];
+		}
+
+		final DMatrixRMaj lMatrix = computeLReduced( n );
+
+		// y is ordered landmark-major / dimension-minor and its trailing
+		// entries are the ndims * ( ndims + 1 ) zeros of the affine block, so
+		// reinterpreting its data as n x ndims *is* the reduction of the right
+		// hand side - no arithmetic, just a reshape
+		final DMatrixRMaj yReduced = new DMatrixRMaj( n, ndims );
+		System.arraycopy( yMatrix.getData(), 0, yReduced.getData(), 0, n * ndims );
+
+		final LinearSolverDense< DMatrixRMaj > solver;
+		if ( nLandmarks < ndims * ndims )
+		{
+			logger.debug( "pseudo inverse solver" );
+
+			// NB: the pseudo-inverse of a Kronecker product is the Kronecker
+			// product of the pseudo-inverses, so the minimum norm least
+			// squares solution reduces just as the exact solution does
+			solver = LinearSolverFactory_DDRM.pseudoInverse( false );
+		}
+		else
+		{
+			logger.debug( "linear solver" );
+			solver = LinearSolverFactory_DDRM.linear( lMatrix.numCols );
+		}
+
+		final DMatrixRMaj wMatrix = new DMatrixRMaj( n, ndims );
+		solver.setA( lMatrix );
+		solver.solve( yReduced, wMatrix );
+
+		reorganizeWReduced( wMatrix );
+	}
+
+	/**
+	 * Builds Lsmall, the {@code n} square matrix that the full L is the
+	 * Kronecker product of with {@code I_ndims}. The counterpart of
+	 * {@link #computeL}, {@link #computeK} and {@link #computeP} taken
+	 * together.
+	 * <p>
+	 * Entry {@code (i,j)} of the upper left {@code nLandmarks} square block is
+	 * the scalar {@code computeG} would have scaled the identity by, and its
+	 * diagonal is the {@code stiffness} of {@code computeReflexiveG}. When the
+	 * affine part is estimated, {@code P = [ srcPts^T | 1 ]} occupies the last
+	 * {@code ndims + 1} columns, {@code P^T} the last rows, and the corner is
+	 * zero.
+	 *
+	 * @param n the size of the reduced system
+	 * @return the reduced system matrix
+	 */
+	protected DMatrixRMaj computeLReduced( final int n )
+	{
+		final DMatrixRMaj lMatrix = new DMatrixRMaj( n, n );
+		final double[] res = new double[ ndims ];
+
+		for ( int i = 0; i < nLandmarks; i++ )
+		{
+			lMatrix.set( i, i, stiffness );
+
+			// K is symmetric, so only the upper triangle is computed
+			for ( int j = i + 1; j < nLandmarks; j++ )
+			{
+				srcPtDisplacement( i, j, res );
+
+				// NB: evaluated exactly as computeG does, square root and all,
+				// so that this path agrees with the full solve to the last
+				// bit. r2LogrFromDisplacement is cheaper but perturbs the low
+				// bits, and building K is O( nLandmarks^2 ) against an
+				// O( nLandmarks^3 ) solve, so this is not where the time goes.
+				final double g = r2Logr( Math.sqrt( normSqrd( res ) ) );
+				lMatrix.set( i, j, g );
+				lMatrix.set( j, i, g );
+			}
+
+			if ( computeAffine )
+			{
+				for ( int d = 0; d < ndims; d++ )
+				{
+					lMatrix.set( i, nLandmarks + d, sourceLandmarks[ d ][ i ] );
+					lMatrix.set( nLandmarks + d, i, sourceLandmarks[ d ][ i ] );
+				}
+
+				lMatrix.set( i, nLandmarks + ndims, 1.0 );
+				lMatrix.set( nLandmarks + ndims, i, 1.0 );
+			}
+		}
+
+		return lMatrix;
+	}
+
+	/**
+	 * Copies the reduced solution into the D, A and b matrices. The
+	 * counterpart of {@link #reorganizeW}.
+	 * <p>
+	 * Row {@code i} holds the knot weights for landmark {@code i}. The next
+	 * {@code ndims} rows hold the affine matrix <em>transposed</em>:
+	 * {@link #reorganizeW} walks the full solution vector with the column
+	 * index outermost, so {@code aMatrix[i][j]} lands in row
+	 * {@code nLandmarks + j}, column {@code i}. The last row is the
+	 * translation.
+	 *
+	 * @param wMatrix the reduced solution, {@code n x ndims}
+	 */
+	protected void reorganizeWReduced( final DMatrixRMaj wMatrix )
+	{
+		// the deformable (non-affine) part of the transform
+		for ( int i = 0; i < nLandmarks; i++ )
+			for ( int d = 0; d < ndims; d++ )
+				dMatrix.set( d, i, wMatrix.get( i, d ) );
+
+		if ( computeAffine )
+		{
+			// the affine part of the transform
+			for ( int j = 0; j < ndims; j++ )
+				for ( int i = 0; i < ndims; i++ )
+					aMatrix[ i ][ j ] = wMatrix.get( nLandmarks + j, i );
+
+			// the translation part of the transform
+			for ( int d = 0; d < ndims; d++ )
+				bVector[ d ] = wMatrix.get( nLandmarks + ndims, d );
+		}
+	}
+
+	/**
+	 * Whether the kernel matrix G is a scalar multiple of the identity for
+	 * this instance, which is what {@link #computeWReduced} needs in order to
+	 * be equivalent to {@link #computeWGeneral}.
+	 * <p>
+	 * It holds for this class, whose {@code computeG} builds
+	 * {@code r2Logr( r ) * I}. It need not hold for a subclass: ITK's elastic
+	 * body spline, for instance, has a genuinely matrix-valued G. So this
+	 * returns false for any subclass that overrides {@code computeG},
+	 * {@code computeReflexiveG}, or any of the methods that assemble or read
+	 * back the system - such a subclass keeps the original code path exactly,
+	 * and its overrides keep being called.
+	 * <p>
+	 * A subclass that customizes those methods but keeps a scalar kernel can
+	 * override this to return true and opt back in, provided its
+	 * {@code computeG} is equivalent to a scalar times the identity and its
+	 * {@code reorganizeW} keeps the ordering this class documents.
+	 *
+	 * @return true if the reduced solve applies
+	 */
+	protected boolean hasScalarKernel()
+	{
+		return SCALAR_KERNEL.get( getClass() ).booleanValue();
+	}
+
+	/**
+	 * Cached per concrete class, since it depends only on which methods that
+	 * class overrides.
+	 */
+	private static final ClassValue< Boolean > SCALAR_KERNEL = new ClassValue< Boolean >()
+	{
+		@Override
+		protected Boolean computeValue( final Class< ? > type )
+		{
+			final boolean customized =
+					isOverridden( type, "computeG", double[].class, DMatrixRMaj.class )
+					|| isOverridden( type, "computeReflexiveG" )
+					|| isOverridden( type, "computeK", DMatrixRMaj.class )
+					|| isOverridden( type, "computeP", DMatrixD1.class )
+					|| isOverridden( type, "computeL", DMatrixRMaj.class, DMatrixRMaj.class )
+					|| isOverridden( type, "reorganizeW", DMatrixRMaj.class );
+
+			return Boolean.valueOf( !customized );
+		}
+	};
+
+	/**
+	 * Whether any class below this one in the hierarchy declares the given
+	 * method.
+	 *
+	 * @param type the concrete class
+	 * @param name the method name
+	 * @param params the method's parameter types
+	 * @return true if the method is overridden
+	 */
+	private static boolean isOverridden( final Class< ? > type, final String name, final Class< ? >... params )
+	{
+		for ( Class< ? > c = type; c != null && c != ThinPlateR2LogRSplineKernelTransform.class; c = c.getSuperclass() )
+		{
+			try
+			{
+				c.getDeclaredMethod( name, params );
+				return true;
+			}
+			catch ( final NoSuchMethodException e )
+			{}
+		}
+
+		return false;
 	}
 
 	protected DMatrixRMaj computeL(final DMatrixRMaj kMatrix, final DMatrixRMaj pMatrix)
