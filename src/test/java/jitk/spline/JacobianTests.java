@@ -109,6 +109,35 @@ public class JacobianTests
 	}
 
 	/**
+	 * The jacobian must also be correct where the query point coincides with a
+	 * landmark. The step is larger than the radius (1e-4) inside which apply
+	 * treats the kernel as zero.
+	 */
+	@Test
+	public void testJacobianAtLandmarks()
+	{
+		ndims = 2;
+		srcPts = new double[][] {
+				{ -1.0, 0.0, 1.0, 0.0, 0.5 },
+				{ 0.0, -1.0, 0.0, 1.0, 0.5 } };
+		tgtPts = new double[][] {
+				{ -1.5, 0.0, 1.0, 0.5, 1.5 },
+				{ 0.0, -1.0, 0.5, 2.0, 0.0 } };
+
+		final ThinPlateR2LogRSplineKernelTransform tps = new ThinPlateR2LogRSplineKernelTransform( ndims, srcPts, tgtPts );
+
+		for ( int l = 0; l < srcPts[ 0 ].length; l++ )
+		{
+			final double[] p = { srcPts[ 0 ][ l ], srcPts[ 1 ][ l ] };
+			final double[][] j = tps.jacobian( p );
+			final double[][] jFiniteDiff = centralDifferenceJacobian( tps, p, 1e-3 );
+			for ( int c = 0; c < ndims; c++ )
+				for ( int d = 0; d < ndims; d++ )
+					assertEquals( "landmark " + l + ", d f_" + c + " / d p_" + d, jFiniteDiff[ c ][ d ], j[ c ][ d ], 1e-4 );
+		}
+	}
+
+	/**
 	 * Numerically estimates the jacobian of a transform at p using central finite
 	 * differences, with the same convention as jacobian: J[ c ][ d ] = d f_c / d p_d.
 	 */

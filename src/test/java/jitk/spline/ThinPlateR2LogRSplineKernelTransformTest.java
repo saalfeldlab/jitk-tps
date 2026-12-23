@@ -337,6 +337,28 @@ public class ThinPlateR2LogRSplineKernelTransformTest
 
 	}
 
+	/**
+	 * For the image of a landmark, the best initial guess is that landmark.
+	 */
+	@Test
+	public void testInitialGuessUsesClosestLandmark()
+	{
+		final double[][] src = new double[][] {
+				{ -1.0, 0.0, 1.0, 0.0, 0.5 },
+				{ 0.0, -1.0, 0.0, 1.0, 0.5 } };
+		final double[][] tgt = new double[][] {
+				{ -1.5, 0.0, 1.0, 0.5, 1.5 },
+				{ 0.0, -1.0, 0.5, 2.0, 0.0 } };
+		final ThinPlateR2LogRSplineKernelTransform tps = new ThinPlateR2LogRSplineKernelTransform( 2, src, tgt );
+
+		for ( int l = 0; l < src[ 0 ].length; l++ )
+		{
+			final double[] guess = tps.initialGuessAtInverse( new double[] { tgt[ 0 ][ l ], tgt[ 1 ][ l ] } );
+			assertEquals( "landmark " + l + " x", src[ 0 ][ l ], guess[ 0 ], 1e-9 );
+			assertEquals( "landmark " + l + " y", src[ 1 ][ l ], guess[ 1 ], 1e-9 );
+		}
+	}
+
 	@Test
 	public void testTPSInverse()
 	{

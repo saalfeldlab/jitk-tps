@@ -68,6 +68,9 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 
 	protected final double[][] sourceLandmarks;
 
+	// where each source landmark maps to, computed on first use
+	private transient volatile double[][] transformedLandmarks;
+
 	protected double[] weights; // TODO: make the weights do something :-P
 
 	protected double[] tmpDisplacement;
@@ -597,7 +600,6 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 		final double[] tmpDisplacement = new double[ ndims ];
 		Arrays.fill( tmpDisplacement, 0 );
 
-		int lmi = 0; // landmark index for active points
 		for ( int lnd = 0; lnd < nLandmarks; lnd++ )
 		{
 			srcPtDisplacement( lnd, p, tmpDisplacement );
@@ -622,10 +624,9 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 				for ( int j = 0; j < ndims; j++ )
 				{
 					final double multiplier = term1 * (-tmpDisplacement[ j ]);
-					derivativeMatrix[ d ][ j ] += multiplier * dMatrix.get( d, lmi );
+					derivativeMatrix[ d ][ j ] += multiplier * dMatrix.get( d, lnd );
 				}
 			}
-			lmi++;
 		}
 
 		return derivativeMatrix;
@@ -1078,23 +1079,44 @@ public class ThinPlateR2LogRSplineKernelTransform implements Serializable
 	}
 
 	/**
-	 * Computes the displacement between the i^th source point and the input
-	 * point.
+	 * Computes the displacement between the transformed i^th source point and
+	 * the input point.
 	 *
 	 * Stores the result in the input array 'res'. Does not validate inputs.
 	 *
-	 * @param i first index
-	 * @param pt the point
+	 * @param i landmark index
+	 * @param pt the point, in target space
 	 * @param res the result
 	 */
 	protected void tgtPtDisplacement( final int i, final double[] pt,
 			final double[] res )
 	{
-		apply( pt, res );
+		final double[] landmark = getTransformedLandmarks()[ i ];
 		for ( int d = 0; d < ndims; d++ )
+			res[ d ] = landmark[ d ] - pt[ d ];
+	}
+
+	/**
+	 * Returns the images of the source landmarks under this transform, indexed
+	 * [ landmark ][ dimension ]. Concurrent first calls may repeat the work,
+	 * but are safe.
+	 */
+	private double[][] getTransformedLandmarks()
+	{
+		double[][] result = transformedLandmarks;
+		if ( result == null )
 		{
-			res[ d ]-= pt[ d ];
+			result = new double[ nLandmarks ][ ndims ];
+			final double[] pt = new double[ ndims ];
+			for ( int l = 0; l < nLandmarks; l++ )
+			{
+				for ( int d = 0; d < ndims; d++ )
+					pt[ d ] = sourceLandmarks[ d ][ l ];
+				apply( pt, result[ l ] );
+			}
+			transformedLandmarks = result;
 		}
+		return result;
 	}
 
 	public static double r2Logr( final double r )
